@@ -47,6 +47,16 @@ REMARK_TRANSLATIONS = (
         "Note: Your submission did not address the assigned topic. "
         "Please read the prompt carefully and respond to the specific question next time.",
     ),
+    (
+        re.compile(r"字数超出（(\d+)词，要求(\d+)-(\d+)）"),
+        r"Note: Your essay is over the word limit (\1 words; the requirement is "
+        r"\2-\3 words). Please aim to stay within the limit next time.",
+    ),
+    (
+        re.compile(r"字数不足（(\d+)词，要求(\d+)-(\d+)）"),
+        r"Note: Your essay is under the word limit (\1 words; the requirement is "
+        r"\2-\3 words). Please make sure to reach the required length next time.",
+    ),
 )
 
 
@@ -57,19 +67,8 @@ def translate_remark(remark: str) -> str:
     return text
 
 
-def _strip_word_count_remarks(remark_text: str) -> str:
-    parts = [p.strip() for p in re.split(r"[；;\n]", remark_text) if p.strip()]
-    kept = [
-        p
-        for p in parts
-        if "字数超出" not in p and "字数不足" not in p and not re.match(r"^字数[：:]", p)
-    ]
-    return "；".join(kept).strip("； ")
-
-
 def build_comment(remark: str | None, *, score: float | int | None = None) -> str:
     remark_text = str(remark).strip() if remark else ""
-    remark_text = _strip_word_count_remarks(remark_text)
     numeric_score: float | None = None
     if isinstance(score, (int, float)):
         numeric_score = float(score)
@@ -103,6 +102,46 @@ def find_firstround_attachment(student_dir: Path, student_id: str) -> Path | Non
     return matches[0] if matches else None
 
 
+def first_n_student_ids(
+    score_xlsx: Path, sheet_name: str | None, n: int
+) -> set[str]:
+    """汇总表中按学号升序的前 N 个学号（与网络学堂列表顺序一致）。"""
+    wb = openpyxl.load_workbook(score_xlsx, data_only=True)
+    sheet = sheet_name or "Essay 1"
+    if sheet not in wb.sheetnames:
+        sheet = wb.sheetnames[0]
+    ws = wb[sheet]
+    ids = [
+        str(ws.cell(row=r, column=1).value).strip()
+        for r in range(3, ws.max_row + 1)
+        if ws.cell(row=r, column=1).value
+    ]
+    return set(sorted(ids)[:n])
+
+
+def resolve_score_column(ws, score_column: str | int | None) -> int:
+    """按列号或表头名定位「用于上传的分数」列，默认 Overall(16)。"""
+    if score_column is None:
+        return COL_OVERALL
+    if isinstance(score_column, int):
+        return score_column
+    needle = str(score_column).strip().lower()
+    if needle.isdigit():
+        return int(needle)
+    for row in (1, 2):
+        for col in range(1, ws.max_column + 1):
+            header = str(ws.cell(row=row, column=col).value or "").strip().lower()
+            if header == needle:
+                return col
+    headers = [
+        ws.cell(row=row, column=c).value
+        for row in (1, 2)
+        for c in range(1, ws.max_column + 1)
+        if ws.cell(row=row, column=c).value
+    ]
+    raise ValueError(f"找不到分数列「{score_column}」，表头: {headers}")
+
+
 def prepare_upload_csv(
     *,
     score_xlsx: Path,
@@ -110,6 +149,8 @@ def prepare_upload_csv(
     output_csv: Path,
     default_wlkcid: str | None = None,
     sheet_name: str | None = None,
+    score_column: str | int | None = None,
+    exclude_ids: set[str] | None = None,
 ) -> Path:
     submissions_csv = assignment_dir / "submissions.csv"
     if not submissions_csv.exists():
@@ -121,10 +162,13 @@ def prepare_upload_csv(
     if sheet not in wb.sheetnames:
         raise ValueError(f"汇总表无 sheet「{sheet}」，现有: {wb.sheetnames}")
     ws = wb[sheet]
+    score_col = resolve_score_column(ws, score_column)
+    score_header = ws.cell(row=1, column=score_col).value
 
     rows: list[dict[str, str]] = []
     missing_attachment: list[str] = []
     missing_xszyid: list[str] = []
+    skipped: list[str] = []
 
     for r in range(3, ws.max_row + 1):
         student_id = ws.cell(r, 1).value
@@ -132,9 +176,13 @@ def prepare_upload_csv(
             continue
         student_id = str(student_id).strip()
         name = str(ws.cell(r, 2).value or "").strip()
-        overall = ws.cell(r, COL_OVERALL).value
+        overall = ws.cell(r, score_col).value
         excellent = ws.cell(r, COL_EXCELLENT).value
         remark = ws.cell(r, COL_REMARK).value
+
+        if exclude_ids and student_id in exclude_ids:
+            skipped.append(f"{student_id}_{name}")
+            continue
 
         student_dir = assignment_dir / f"{student_id}_{name}"
         attachment = find_firstround_attachment(student_dir, student_id)
@@ -189,7 +237,12 @@ def prepare_upload_csv(
         writer.writerows(rows)
 
     excellent_count = sum(1 for row in rows if row["优秀作业"] == "1")
-    print(f"已生成上传 CSV: {output_csv} ({len(rows)} 人，优秀作业 {excellent_count} 人)")
+    print(
+        f"已生成上传 CSV: {output_csv} ({len(rows)} 人，优秀作业 {excellent_count} 人)"
+        f" | 分数列: {score_header or f'第{score_col}列'}"
+    )
+    if skipped:
+        print(f"  按名单跳过 {len(skipped)} 人（由另一位助教评分）")
     return output_csv
 
 
@@ -215,6 +268,19 @@ def main(argv: list[str] | None = None) -> int:
         "--sheet",
         help="分数汇总 sheet（默认按 --dir 推断 Essay 1 / Essay 2）",
     )
+    parser.add_argument(
+        "--score-column",
+        help="上传用分数列（表头名，如 Curved；默认 Overall 第 16 列）",
+    )
+    parser.add_argument(
+        "--exclude-ids",
+        help="不上传的学号，逗号分隔（如另一位助教已评分的学生）",
+    )
+    parser.add_argument(
+        "--exclude-first",
+        type=int,
+        help="按学号升序跳过前 N 人（与网络学堂列表顺序一致）",
+    )
     args = parser.parse_args(argv)
 
     root = download_root()
@@ -222,12 +288,20 @@ def main(argv: list[str] | None = None) -> int:
     assignment_dir = args.dir or (root / DEFAULT_ASSIGNMENT_DIR)
     output_csv = args.output or (assignment_dir / "learn_upload.csv")
 
+    exclude: set[str] = set()
+    if args.exclude_ids:
+        exclude |= {x.strip() for x in args.exclude_ids.split(",") if x.strip()}
+    if args.exclude_first:
+        exclude |= first_n_student_ids(score_xlsx, args.sheet, args.exclude_first)
+
     prepare_upload_csv(
         score_xlsx=score_xlsx,
         assignment_dir=assignment_dir,
         output_csv=output_csv,
         default_wlkcid=args.wlkcid,
         sheet_name=args.sheet,
+        score_column=args.score_column,
+        exclude_ids=exclude,
     )
     return 0
 

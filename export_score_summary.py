@@ -245,20 +245,25 @@ def export_score_summary(
     return target
 
 
+def _sheet_has_rows(ws) -> bool:
+    return any(ws.cell(r, 1).value for r in range(3, ws.max_row + 1))
+
+
 def sync_combined_summary(
     *,
     download_root_path: Path,
+    essays: tuple[int, ...] = (1, 2),
+    force: bool = False,
     combined_path: Path | None = None,
     essay2_standalone_path: Path | None = None,
 ) -> tuple[Path, Path]:
-    """Refresh Essay 1 & 2 in combined xlsx; also write Essay2 standalone copy."""
+    """Fill/refresh the given essays in the combined xlsx; keep sheets already filled.
+
+    A sheet that already has student rows is preserved (scores, 优秀作业, 字数, 备注)
+    unless ``force`` is set, so grading a new essay never rewrites earlier ones.
+    """
     combined = combined_path or (download_root_path / COMBINED_OUTPUT_NAME)
     essay2_only = essay2_standalone_path or (download_root_path / ESSAY2_STANDALONE_NAME)
-    essay1_dir = download_root_path / "Essay1"
-    essay2_dir = download_root_path / "Essay2"
-
-    if not essay1_dir.is_dir() or not essay2_dir.is_dir():
-        raise FileNotFoundError("需要 downloads/Essay1 与 downloads/Essay2")
 
     tpl = template_path()
     had_combined = combined.exists()
@@ -269,23 +274,28 @@ def sync_combined_summary(
         wb = openpyxl.load_workbook(combined)
 
     tpl_wb = openpyxl.load_workbook(tpl)
-    for name in ("Essay 1", "Essay 2"):
-        _ensure_sheet_from_template(wb, tpl_wb, name)
-
-    extras_e1 = read_extra_columns(wb["Essay 1"]) if had_combined else {}
-    if had_combined:
-        print("保留已有 Essay 1 sheet（分数/优秀作业/字数/备注），仅刷新 Essay 2。")
-    else:
-        export_scores_to_sheet(wb, essay1_dir, "Essay 1", preserve_extras=extras_e1)
-    export_scores_to_sheet(wb, essay2_dir, "Essay 2", preserve_extras=None)
+    for n in essays:
+        sheet = f"Essay {n}"
+        group_dir = download_root_path / f"Essay{n}"
+        if not group_dir.is_dir():
+            print(f"跳过 {sheet}: 找不到目录 {group_dir.name}")
+            continue
+        _ensure_sheet_from_template(wb, tpl_wb, sheet)
+        if _sheet_has_rows(wb[sheet]) and not force:
+            print(f"保留已有 {sheet}（分数/优秀作业/字数/备注）")
+            continue
+        extras = read_extra_columns(wb[sheet]) if had_combined else None
+        export_scores_to_sheet(wb, group_dir, sheet, preserve_extras=extras)
+        print(f"已刷新 {sheet}")
     wb.save(combined)
 
-    shutil.copy2(combined, essay2_only)
-    wb2 = openpyxl.load_workbook(combined)
-    for sn in list(wb2.sheetnames):
-        if sn != "Essay 2":
-            del wb2[sn]
-    wb2.save(essay2_only)
+    if "Essay 2" in wb.sheetnames:
+        shutil.copy2(combined, essay2_only)
+        wb2 = openpyxl.load_workbook(combined)
+        for sn in list(wb2.sheetnames):
+            if sn != "Essay 2":
+                del wb2[sn]
+        wb2.save(essay2_only)
 
     return combined, essay2_only
 
@@ -298,14 +308,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--combined",
         action="store_true",
-        help="更新 downloads/Minc2026Essays分数汇总.xlsx（Essay1+Essay2）并生成 Essay2 独立副本",
+        help="更新 downloads/Minc2026Essays分数汇总.xlsx（多 Essay sheet）并生成 Essay2 独立副本",
+    )
+    parser.add_argument(
+        "--essay",
+        type=int,
+        action="append",
+        help="只处理指定 Essay 序号（可重复，如 --essay 3）；默认 Essay 1 与 2",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="已有数据的 sheet 也重新导出（会覆盖分数，但保留优秀作业/字数/备注）",
     )
     args = parser.parse_args(argv)
 
     root = download_root()
 
     if args.combined:
-        combined, essay2_only = sync_combined_summary(download_root_path=root)
+        essays = tuple(args.essay) if args.essay else (1, 2)
+        combined, essay2_only = sync_combined_summary(
+            download_root_path=root, essays=essays, force=args.force
+        )
         print(f"已更新汇总: {combined}")
         print(f"已保留 Essay2 独立文件: {essay2_only}")
         return 0

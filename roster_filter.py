@@ -57,12 +57,15 @@ def filter_score_workbook(
     score_xlsx: Path,
     roster_path: Path,
     *,
-    sheets: tuple[str, ...] = ("Essay 1", "Essay 2"),
+    sheets: tuple[str, ...] | None = None,
 ) -> dict[str, list[str]]:
     roster_ids = load_roster_ids(roster_path)
     wb = openpyxl.load_workbook(score_xlsx)
     report: dict[str, list[str]] = {}
-    for name in sheets:
+    targets = sheets or tuple(
+        name for name in wb.sheetnames if re.fullmatch(r"Essay\s*\d+", name.strip())
+    )
+    for name in targets:
         if name not in wb.sheetnames:
             continue
         report[name] = filter_sheet_rows(wb[name], roster_ids)

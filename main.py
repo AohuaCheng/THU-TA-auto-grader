@@ -16,7 +16,7 @@ from learn_client import LearnTAClient, parse_assignment_url
 from export_score_summary import export_score_summary
 from format_feedback import run_format_feedback
 from annotate_word_count import annotate_combined_workbook, annotate_word_count
-from prepare_learn_upload import prepare_upload_csv
+from prepare_learn_upload import first_n_student_ids, prepare_upload_csv
 from paths import download_root
 from login_manager import BrowserLoginManager
 from yuketang_client import DEFAULT_SESSION_FILE, YuketangBrowser
@@ -123,6 +123,29 @@ def cmd_annotate_word_count(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_curve_scores(args: argparse.Namespace) -> None:
+    from curve_scores import DEFAULT_SCORE_XLSX, apply_curve, read_topic_scores
+    import openpyxl
+
+    scores = Path(args.scores) if args.scores else download_root() / DEFAULT_SCORE_XLSX
+    sheet = args.sheet or "Essay 3"
+    wb = openpyxl.load_workbook(scores, data_only=True)
+    if sheet not in wb.sheetnames:
+        print(f"工作簿无 sheet「{sheet}」，现有: {wb.sheetnames}")
+        sys.exit(1)
+    groups = read_topic_scores(wb[sheet])
+    reference = args.reference or max(groups, key=lambda k: len(groups[k]))
+    apply_curve(
+        scores,
+        sheet=sheet,
+        reference=reference,
+        delta=args.delta,
+        to_mean=args.to_mean,
+        cap=args.cap,
+        dry_run=args.dry_run,
+    )
+
+
 def cmd_prepare_upload(args: argparse.Namespace) -> None:
     if args.dir:
         assignment_dir = Path(args.dir)
@@ -132,12 +155,22 @@ def cmd_prepare_upload(args: argparse.Namespace) -> None:
     scores = Path(args.scores) if args.scores else download_root() / "Minc2026Essays分数汇总.xlsx"
     output = Path(args.output) if args.output else assignment_dir / "learn_upload.csv"
 
+    exclude: set[str] = set()
+    if getattr(args, "exclude_ids", None):
+        exclude |= {x.strip() for x in args.exclude_ids.split(",") if x.strip()}
+    if getattr(args, "exclude_first", None):
+        exclude |= first_n_student_ids(
+            scores, getattr(args, "sheet", None), args.exclude_first
+        )
+
     prepare_upload_csv(
         score_xlsx=scores,
         assignment_dir=assignment_dir,
         output_csv=output,
         default_wlkcid=args.wlkcid,
         sheet_name=getattr(args, "sheet", None),
+        score_column=getattr(args, "score_column", None),
+        exclude_ids=exclude,
     )
 
 
@@ -275,6 +308,11 @@ def cmd_export_total_grades(args: argparse.Namespace) -> None:
         scores_xlsx=scores,
         output_path=output,
         template_path=template,
+        exclude_ids={
+            x.strip()
+            for x in str(getattr(args, "exclude_ids", "") or "").split(",")
+            if x.strip()
+        },
     )
     print(f"已生成: {path}")
 
@@ -316,9 +354,15 @@ def cmd_export_scores(args: argparse.Namespace) -> None:
     if getattr(args, "combined", False):
         from export_score_summary import sync_combined_summary
 
-        combined, essay2_only = sync_combined_summary(download_root_path=download_root())
+        essays = tuple(args.essay) if getattr(args, "essay", None) else (1, 2)
+        combined, essay2_only = sync_combined_summary(
+            download_root_path=download_root(),
+            essays=essays,
+            force=getattr(args, "force", False),
+        )
         print(f"已更新汇总: {combined}")
-        print(f"已保留 Essay2 独立文件: {essay2_only}")
+        if essay2_only.exists():
+            print(f"已保留 Essay2 独立文件: {essay2_only}")
         return
 
     if args.dir:
@@ -566,7 +610,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_scores.add_argument(
         "--combined",
         action="store_true",
-        help="更新 downloads/Minc2026Essays分数汇总.xlsx（Essay1+Essay2 分 sheet）并生成 Essay2 独立副本",
+        help="更新 downloads/Minc2026Essays分数汇总.xlsx（多 Essay sheet）并生成 Essay2 独立副本",
+    )
+    p_scores.add_argument(
+        "--essay",
+        type=int,
+        action="append",
+        help="只处理指定 Essay 序号（可重复，如 --essay 3）；默认 Essay 1 与 2",
+    )
+    p_scores.add_argument(
+        "--force",
+        action="store_true",
+        help="已有数据的 sheet 也重新导出（覆盖分数，保留优秀作业/字数/备注）",
     )
     p_scores.set_defaults(func=cmd_export_scores)
 
@@ -581,6 +636,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_total.add_argument("--scores", help="Minc2026Essays分数汇总.xlsx 路径")
     p_total.add_argument("--output", help="输出 xlsx 路径")
     p_total.add_argument("--template", help="总成绩模板（默认 templates/MINC 2025 总成绩 样例.xlsx）")
+    p_total.add_argument(
+        "--exclude-ids",
+        help="退课学生学号，逗号分隔（从总成绩表中剔除）",
+    )
     p_total.set_defaults(func=cmd_export_total_grades)
 
     p_roster = sub.add_parser(
@@ -655,7 +714,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_prep.add_argument("--output", help="输出 CSV（默认 作业目录/learn_upload.csv）")
     p_prep.add_argument("--wlkcid", help="默认 wlkcid")
+    p_prep.add_argument(
+        "--score-column",
+        help="上传用分数列（表头名，如 Curved；默认 Overall 第 16 列）",
+    )
+    p_prep.add_argument(
+        "--exclude-ids",
+        help="不上传的学号，逗号分隔",
+    )
+    p_prep.add_argument(
+        "--exclude-first",
+        type=int,
+        help="按学号升序跳过前 N 人（与网络学堂列表顺序一致）",
+    )
     p_prep.set_defaults(func=cmd_prepare_upload)
+
+    p_curve = sub.add_parser(
+        "curve-scores",
+        help="给汇总表增加 Curved 列（按题组 curve 分数）",
+    )
+    p_curve.add_argument("--scores", help="汇总 xlsx 路径")
+    p_curve.add_argument("--sheet", help="工作表名（默认 Essay 3）")
+    p_curve.add_argument("--reference", help="基准选项（不加分），默认取人数最多的一组")
+    p_curve.add_argument("--delta", type=float, help="给非基准组统一加多少分")
+    p_curve.add_argument(
+        "--to-mean", action="store_true", help="按均值差自动加分，使各组均值对齐"
+    )
+    p_curve.add_argument("--cap", type=float, help="分数上限（如 100）")
+    p_curve.add_argument("--dry-run", action="store_true", help="只打印，不写文件")
+    p_curve.set_defaults(func=cmd_curve_scores)
 
     p_upload = sub.add_parser("upload", help="从 CSV 批量上传批改结果")
     p_upload.add_argument(

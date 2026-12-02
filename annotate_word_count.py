@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
 
 import openpyxl
@@ -24,10 +25,16 @@ DEFAULT_ASSIGNMENT_DIR = "Essay1"
 COL_WORD_COUNT = 18
 COL_REMARK = 19
 
-SHEET_ASSIGNMENT = {
-    "Essay 1": "Essay1",
-    "Essay 2": "Essay2",
-}
+def _discover_sheet_assignment(download_root_path: Path) -> dict[str, str]:
+    """扫描 downloads/EssayN 目录 → {"Essay N": "EssayN"}。"""
+    mapping: dict[str, str] = {}
+    for path in sorted(download_root_path.iterdir()):
+        if not path.is_dir():
+            continue
+        match = re.fullmatch(r"Essay\s*(\d+)", path.name, re.I)
+        if match:
+            mapping[f"Essay {int(match.group(1))}"] = path.name
+    return mapping or dict(SHEET_ASSIGNMENT)
 
 
 def annotate_word_count(
@@ -102,17 +109,20 @@ def annotate_combined_workbook(
     min_words: int = MIN_WORDS,
     max_words: int = MAX_WORDS,
 ) -> Path:
-    for sheet, subdir in SHEET_ASSIGNMENT.items():
+    for sheet, subdir in _discover_sheet_assignment(download_root_path).items():
         assignment_dir = download_root_path / subdir
         if not assignment_dir.is_dir():
             continue
-        annotate_word_count(
-            score_xlsx=score_xlsx,
-            assignment_dir=assignment_dir,
-            sheet_name=sheet,
-            min_words=min_words,
-            max_words=max_words,
-        )
+        try:
+            annotate_word_count(
+                score_xlsx=score_xlsx,
+                assignment_dir=assignment_dir,
+                sheet_name=sheet,
+                min_words=min_words,
+                max_words=max_words,
+            )
+        except KeyError:
+            print(f"跳过 {sheet}: 汇总表无该 sheet")
     return score_xlsx
 
 

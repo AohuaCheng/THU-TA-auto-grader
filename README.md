@@ -109,7 +109,7 @@ cp credentials.local.env.example credentials.local.env
 | ③ 导出分数 | `./scripts/run.sh export-scores --dir ../downloads/Essay1` | 生成 `../downloads/Minc2026Essays分数汇总.xlsx` |
 | ④ 生成上传用反馈 | `./scripts/run.sh format-feedback --dir ../downloads/Essay1` | 生成符合网络学堂上传格式的 `Firstround_feedback_学号.docx` |
 | ⑤ 字数列（可选） | `./scripts/run.sh annotate-word-count` | 在 xlsx 增加「字数」列 |
-| ⑥ 准备上传 CSV | `./scripts/run.sh prepare-upload` | 生成 `../downloads/Essay1/learn_upload.csv` |
+| ⑥ 准备上传 CSV | `./scripts/run.sh prepare-upload --dir ../downloads/Essay3 --sheet "Essay 3"` | 生成 `../downloads/Essay3/learn_upload.csv` |
 | ⑦ 回传网络学堂 | 先 dry-run，再 `--confirm` | 见下文；菜单里选 9 / 10 |
 
 **回传网络学堂（务必先 dry-run）：**
@@ -180,6 +180,37 @@ feedback 保存为 `{原稿名}_feedback.docx`。文件名含 `#` 的 docx 上�
 ```
 
 `format-feedback` 输出的 `Firstround_feedback_学号.docx` 即为**符合网络学堂「评语附件」要求**的 docx（由雨课堂 feedback 中的 Review Comments 生成）。
+
+### 多选项作业：curve 与总成绩
+
+同一份作业若给了两个题目选项，两组难度可能不同，直接用原始分比较会不公平。`curve-scores` 会在汇总表新增一列 `Curved`（原始 `Overall` 保留不动）：
+
+```bash
+# 方案一：Difficult 组统一 +3 分（简单、好向学生解释）
+./scripts/run.sh curve-scores --sheet "Essay 3" --reference Perception --delta 3 --cap 100
+
+# 方案二：按均分差自动对齐（会产生小数分）
+./scripts/run.sh curve-scores --sheet "Essay 3" --reference Perception --to-mean
+```
+
+`--reference` 是不加分的基准组（默认为人数最多的一组），`--cap` 防止加分后超过 100。
+
+让上传 CSV 使用 curve 后的分数，并跳过他人已评分的学生：
+
+```bash
+./scripts/run.sh prepare-upload --dir ../downloads/Essay3 --sheet "Essay 3" \
+    --score-column Curved --exclude-first 15
+```
+
+`--score-column` 接受表头名（如 `Curved`），默认取 `Overall` 列；`--exclude-ids` 可按学号精确排除。
+
+生成整门课总成绩（`Essay scores` + `总成绩` 两个 sheet，自动包含 Essay 3 并采用 `Curved` 分）：
+
+```bash
+./scripts/run.sh export-total-grades --exclude-ids 2026080325   # --exclude-ids 填退课学生
+```
+
+`Total` 公式为 `AVERAGE(Essay1..N)*0.6`，`Final Score` 汇总各项；缺交作业的单元格留空，`AVERAGE` 会自动忽略空值（不会按 0 分拉低）。
 
 ## 安全说明
 

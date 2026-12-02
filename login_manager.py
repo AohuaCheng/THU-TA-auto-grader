@@ -7,6 +7,7 @@ https://github.com/Trinkle23897/learn2018-autodown
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -176,13 +177,27 @@ class BrowserLoginManager:
             self.driver.get(f"{LEARN_BASE_URL}/f/wlxt/index/course/student/")
             time.sleep(2)
 
-        # SSO 刚跳转到 learn 时 cookie 可能尚未写全，稍等并刷新主页再取。
-        deadline = time.time() + 45
+        # SSO 刚跳转到 learn 时 cookie 可能尚未写全；开启双因素时需等用户在
+        # 手机 / 浏览器完成确认，因此这里保持窗口并轮询，而不是马上放弃。
+        wait_seconds = int(os.getenv("THU_LOGIN_WAIT", "240") or "240")
+        self.driver.get(f"{LEARN_BASE_URL}/f/wlxt/index/course/student/")
+        deadline = time.time() + wait_seconds
+        last_refresh = time.time()
+        last_count = None
         while time.time() < deadline:
-            self.driver.get(f"{LEARN_BASE_URL}/f/wlxt/index/course/student/")
-            time.sleep(2)
-            if len(self.driver.get_cookies()) >= 3:
+            cookies = self.driver.get_cookies()
+            count = len(cookies)
+            if count != last_count:
+                names = ", ".join(sorted(c["name"] for c in cookies))
+                self._log(f"当前 cookie {count} 个: {names}")
+                last_count = count
+            if self._session_cookies_ready(cookies):
                 break
+            # 每 20 秒刷新一次主页，触发网络学堂写入会话 cookie。
+            if time.time() - last_refresh > 20:
+                self._log("仍在等待登录完成（如已开启双因素认证，请在手机端确认）...")
+                self.driver.get(f"{LEARN_BASE_URL}/f/wlxt/index/course/student/")
+                last_refresh = time.time()
             time.sleep(2)
 
         if not self._build_session_from_browser():
@@ -194,6 +209,10 @@ class BrowserLoginManager:
 
         self._log("已进入网络学堂，但会话验证失败，可能尚未完成登录。")
         return False
+
+    def _session_cookies_ready(self, cookies: list[dict]) -> bool:
+        """learn 登录态只需 JSESSIONID（可选 XSRF-TOKEN），不必等 cookie 数量。"""
+        return any(c.get("name") == "JSESSIONID" for c in cookies)
 
     def _build_session_from_browser(self) -> bool:
         browser_cookies = self.driver.get_cookies()
@@ -217,8 +236,8 @@ class BrowserLoginManager:
         session.headers.update(headers)
         self.session = session
         self._log(f"已提取 {len(self.cookies)} 个 cookie。")
-        if len(self.cookies) < 3:
-            self._log("cookie 数量过少，通常表示尚未真正登录网络学堂。")
+        if "JSESSIONID" not in self.cookies:
+            self._log("缺少 JSESSIONID，通常表示尚未真正登录网络学堂。")
             return False
         return True
 
